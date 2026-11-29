@@ -11,9 +11,11 @@
     <Version>1.0.0</Version>
     <Authors>Kelompok AB to Z (Arnold, Zakhrova, Johannes)</Authors>
     <Description>Aplikasi Desktop Pemantau Kualitas Udara &amp; Pelacak Jejak Karbon Terintegrasi REST API</Description>
+    <ApplicationIcon>CarbonAir.ico</ApplicationIcon>
   </PropertyGroup>
 
   <ItemGroup>
+    <Resource Include="CarbonAir.ico" />
     <Resource Include="map_indonesia_clean.png" />
   </ItemGroup>
 
