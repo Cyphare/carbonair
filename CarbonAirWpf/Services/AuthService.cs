@@ -27,7 +27,7 @@ namespace CarbonAirWpf.Services
                 return null;
             }
 
-            return CreateAccount(record.Username, record.Role, record.Email, record.City);
+            return CreateAccount(record.Id, record.Username, record.Role, record.Email, record.City);
         }
 
         public (bool Success, string Message) Register(string username, string password, string email, string city)
@@ -96,6 +96,11 @@ namespace CarbonAirWpf.Services
                 : (false, "Password lama tidak sesuai.");
         }
 
+        public List<UserDbRecord> GetAllUsers()
+        {
+            return _dbHelper.GetAllUsers();
+        }
+
         public List<string> GetAllUsernames()
         {
             return _dbHelper.GetAllUsernames();
@@ -108,19 +113,19 @@ namespace CarbonAirWpf.Services
             {
                 return null;
             }
-            return CreateAccount(profile.Username, profile.Role, profile.Email, profile.City);
+            return CreateAccount(profile.Id, profile.Username, profile.Role, profile.Email, profile.City);
         }
 
         // Polymorphism
-        private static Account CreateAccount(string username, string role, string email, string city)
+        private static Account CreateAccount(int id, string username, string role, string email, string city)
         {
             if (role.Contains("Utama", StringComparison.OrdinalIgnoreCase) ||
                 role.Contains("Admin", StringComparison.OrdinalIgnoreCase))
             {
-                return new AdminAccount(username, role, email, city);
+                return new AdminAccount(id, username, role, email, city);
             }
 
-            return new RegularAccount(username, role, email, city);
+            return new RegularAccount(id, username, role, email, city);
         }
     }
 }

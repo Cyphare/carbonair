@@ -18,8 +18,14 @@ namespace CarbonAirWpf
 {
     public partial class DashboardWindow : Window
     {
+        private sealed record UserOption(int Id, string Username)
+        {
+            public override string ToString() => Username;
+        }
+
         private readonly Account _account;
-        private string _activeLogUser;
+        private int _activeLogUserId;
+        private string _activeLogUsername;
         private string _selectedEnergyType = "Listrik";
         private string _selectedLogFilter = "Semua";
         private int? _editingRecordId;
@@ -42,14 +48,15 @@ namespace CarbonAirWpf
         private readonly SolidColorBrush _inactiveBg = Brushes.Transparent;
         private readonly SolidColorBrush _inactiveText = new(Color.FromRgb(0x37, 0x41, 0x51));
 
-        public DashboardWindow() : this(new AdminAccount("user1", "Pengguna Utama", "user1@carbonair.local", "Yogyakarta")) { }
+        public DashboardWindow() : this(new AdminAccount(1, "user1", "Pengguna Utama", "user1@carbonair.local", "Yogyakarta")) { }
 
         public DashboardWindow(Account account)
         {
             InitializeComponent();
 
             _account = account;
-            _activeLogUser = account.Username;
+            _activeLogUserId = account.Id;
+            _activeLogUsername = account.Username;
             _authService = new AuthService();
             _emissionService = new EmissionService();
             _apiService = new AirQualityApiService();
@@ -106,17 +113,37 @@ namespace CarbonAirWpf
 
         private void RefreshUserSwitcherList()
         {
-            cbActiveUser.Items.Clear();
-            var users = _authService.GetAllUsernames();
-            if (users.Count == 0)
+            bool prevInit = _isInitializingControls;
+            _isInitializingControls = true;
+            try
             {
-                users.Add(_account.Username);
+                cbActiveUser.Items.Clear();
+                var options = _authService.GetAllUsers()
+                    .Select(u => new UserOption(u.Id, u.Username))
+                    .ToList();
+
+                if (options.Count == 0)
+                {
+                    options.Add(new UserOption(_account.Id, _account.Username));
+                }
+
+                foreach (var opt in options)
+                {
+                    cbActiveUser.Items.Add(opt);
+                }
+
+                var selected = options.FirstOrDefault(o => o.Id == _activeLogUserId)
+                               ?? options.FirstOrDefault(o => string.Equals(o.Username, _activeLogUsername, StringComparison.OrdinalIgnoreCase))
+                               ?? options[0];
+
+                cbActiveUser.SelectedItem = selected;
+                _activeLogUserId = selected.Id;
+                _activeLogUsername = selected.Username;
             }
-            foreach (string u in users)
+            finally
             {
-                cbActiveUser.Items.Add(u);
+                _isInitializingControls = prevInit;
             }
-            cbActiveUser.SelectedItem = users.Contains(_activeLogUser) ? _activeLogUser : users[0];
         }
 
         private void LoadSettingsIntoUi()
@@ -484,7 +511,7 @@ namespace CarbonAirWpf
         {
             string unit = AppConfigManager.Current.Display.EmissionUnit;
 
-            List<EmissionRecord> allUserLogs = _emissionService.GetUserLogs(_activeLogUser, null);
+            List<EmissionRecord> allUserLogs = _emissionService.GetUserLogs(_activeLogUserId, null);
             _currentUserTotalCo2Kg = allUserLogs.Sum(l => l.Co2);
 
             txtDashboardTotalEmisi.Text = EmissionRecord.FormatTotalCo2(_currentUserTotalCo2Kg, unit);
@@ -492,7 +519,7 @@ namespace CarbonAirWpf
 
             List<EmissionRecord> filteredLogs = _selectedLogFilter == "Semua"
                 ? allUserLogs
-                : _emissionService.GetUserLogs(_activeLogUser, _selectedLogFilter);
+                : allUserLogs.Where(l => string.Equals(l.EnergyType, _selectedLogFilter, StringComparison.OrdinalIgnoreCase)).ToList();
 
             double filteredCo2Kg = filteredLogs.Sum(l => l.Co2);
             txtTotalEmisiSummary.Text = $"Total ({_selectedLogFilter}): {EmissionRecord.FormatTotalCo2(filteredCo2Kg, unit)}";
@@ -505,7 +532,7 @@ namespace CarbonAirWpf
                     Padding = new Thickness(12, 24, 12, 24),
                     Child = new TextBlock
                     {
-                        Text = $"Belum ada catatan emisi ({_selectedLogFilter}) untuk pengguna '{_activeLogUser}'.",
+                        Text = $"Belum ada catatan emisi ({_selectedLogFilter}) untuk pengguna '{_activeLogUsername}'.",
                         Foreground = new SolidColorBrush(Color.FromRgb(0x52, 0x52, 0x5B)),
                         FontSize = 12.5,
                         HorizontalAlignment = HorizontalAlignment.Center
@@ -669,7 +696,7 @@ namespace CarbonAirWpf
                 return;
             }
 
-            if (_emissionService.DeleteEmission(log.Id, _activeLogUser))
+            if (_emissionService.DeleteEmission(log.Id, _activeLogUserId))
             {
                 if (_editingRecordId == log.Id)
                 {
@@ -761,8 +788,8 @@ namespace CarbonAirWpf
 
             bool isEditing = _editingRecordId.HasValue;
             bool success = isEditing
-                ? _emissionService.UpdateEmission(_editingRecordId!.Value, _activeLogUser, _selectedEnergyType, amount, date)
-                : _emissionService.RecordEmission(_activeLogUser, _selectedEnergyType, amount, date);
+                ? _emissionService.UpdateEmission(_editingRecordId!.Value, _activeLogUserId, _selectedEnergyType, amount, date)
+                : _emissionService.RecordEmission(_activeLogUserId, _selectedEnergyType, amount, date);
 
             if (success)
             {
@@ -774,7 +801,7 @@ namespace CarbonAirWpf
                         CultureInfo.InvariantCulture,
                         "{0}\n\nPengguna: {1}\nJenis Energi: {2}\nJumlah: {3:0.##} {4}\nFaktor Emisi: {5:F2} kg/{4}\nHasil Emisi: +{6:F2} kg CO₂",
                         isEditing ? "Perubahan Jejak Karbon Disimpan!" : "Jejak Karbon Berhasil Dihitung & Disimpan!",
-                        _activeLogUser,
+                        _activeLogUsername,
                         calc.EnergyType,
                         amount,
                         calc.Unit,
@@ -797,8 +824,9 @@ namespace CarbonAirWpf
 
         private void cbActiveUser_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
-            if (_isInitializingControls || cbActiveUser.SelectedItem == null) return;
-            _activeLogUser = cbActiveUser.SelectedItem.ToString() ?? _account.Username;
+            if (_isInitializingControls || cbActiveUser.SelectedItem is not UserOption selected) return;
+            _activeLogUserId = selected.Id;
+            _activeLogUsername = selected.Username;
             CancelEditMode();
             LoadUserData();
         }
@@ -829,7 +857,7 @@ namespace CarbonAirWpf
 
         private void btnExportCsv_Click(object sender, RoutedEventArgs e)
         {
-            var logs = _emissionService.GetUserLogs(_activeLogUser, _selectedLogFilter == "Semua" ? null : _selectedLogFilter);
+            var logs = _emissionService.GetUserLogs(_activeLogUserId, _selectedLogFilter == "Semua" ? null : _selectedLogFilter);
             if (logs.Count == 0)
             {
                 MessageBox.Show("Tidak ada data catatan emisi untuk diekspor.", "Informasi", MessageBoxButton.OK, MessageBoxImage.Information);
@@ -839,7 +867,7 @@ namespace CarbonAirWpf
             var dlg = new SaveFileDialog
             {
                 Filter = "CSV File (*.csv)|*.csv",
-                FileName = $"CarbonAir_Emisi_{_activeLogUser}_{DateTime.Now:yyyyMMdd}.csv",
+                FileName = $"CarbonAir_Emisi_{_activeLogUsername}_{DateTime.Now:yyyyMMdd}.csv",
                 Title = "Ekspor Riwayat Emisi ke CSV"
             };
 
@@ -1002,6 +1030,21 @@ namespace CarbonAirWpf
             {
                 _authService = new AuthService();
                 _emissionService = new EmissionService();
+
+                var refreshed = _authService.GetUserAccount(_account.Username);
+                if (refreshed != null)
+                {
+                    _account.Id = refreshed.Id;
+                    _account.Role = refreshed.Role;
+                    _account.Email = refreshed.Email;
+                    _account.City = refreshed.City;
+
+                    if (string.Equals(_activeLogUsername, _account.Username, StringComparison.OrdinalIgnoreCase))
+                    {
+                        _activeLogUserId = refreshed.Id;
+                    }
+                }
+
                 UpdateDatabaseInfoText();
                 if (_account.CanManageAllUsers)
                 {

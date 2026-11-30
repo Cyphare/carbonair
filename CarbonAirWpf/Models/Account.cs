@@ -3,10 +3,17 @@ namespace CarbonAirWpf.Models
     // Encapsulation & Abstraction
     public abstract class Account
     {
+        private int _id;
         private string _username = string.Empty;
         private string _role = string.Empty;
         private string _email = string.Empty;
         private string _city = "Yogyakarta";
+
+        public int Id
+        {
+            get => _id;
+            set => _id = value < 0 ? 0 : value;
+        }
 
         public string Username
         {

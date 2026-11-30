@@ -9,7 +9,7 @@ using Npgsql;
 
 namespace CarbonAirWpf.Data
 {
-    public record UserDbRecord(string Username, string Role, string Email, string City);
+    public record UserDbRecord(int Id, string Username, string Role, string Email, string City);
 
     /// <summary>
     /// Dual-mode database helper supporting zero-config SQLite (default) and PostgreSQL server.
@@ -72,7 +72,13 @@ namespace CarbonAirWpf.Data
                 Directory.CreateDirectory(dir);
             }
 
-            return new SqliteConnection($"Data Source={dbPath}");
+            string connStr = new SqliteConnectionStringBuilder
+            {
+                DataSource = dbPath,
+                ForeignKeys = true
+            }.ConnectionString;
+
+            return new SqliteConnection(connStr);
         }
 
         public static (bool Success, string Message) InitializeDefaultDatabase()
@@ -141,7 +147,7 @@ namespace CarbonAirWpf.Data
 
                         CREATE TABLE IF NOT EXISTS emission_logs (
                             id SERIAL PRIMARY KEY,
-                            username VARCHAR(50) NOT NULL,
+                            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
                             energy_type VARCHAR(20) NOT NULL,
                             log_date VARCHAR(30) NOT NULL,
                             amount NUMERIC(10,2) NOT NULL,
@@ -151,6 +157,15 @@ namespace CarbonAirWpf.Data
                     using var cmd = conn.CreateCommand();
                     cmd.CommandText = ddlPg;
                     cmd.ExecuteNonQuery();
+
+                    MigratePostgreSqlEmissionLogsIfNeeded(conn);
+
+                    using var idxCmd = conn.CreateCommand();
+                    idxCmd.CommandText = @"
+                        CREATE INDEX IF NOT EXISTS idx_emission_logs_user_date
+                            ON emission_logs (user_id, log_date DESC, id DESC);
+                    ";
+                    idxCmd.ExecuteNonQuery();
                 }
                 else
                 {
@@ -166,11 +181,12 @@ namespace CarbonAirWpf.Data
 
                         CREATE TABLE IF NOT EXISTS emission_logs (
                             id INTEGER PRIMARY KEY AUTOINCREMENT,
-                            username TEXT NOT NULL,
+                            user_id INTEGER NOT NULL,
                             energy_type TEXT NOT NULL,
                             log_date TEXT NOT NULL,
                             amount REAL NOT NULL,
-                            co2_emission REAL NOT NULL
+                            co2_emission REAL NOT NULL,
+                            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
                         );
                     ";
                     using var cmd = conn.CreateCommand();
@@ -179,6 +195,15 @@ namespace CarbonAirWpf.Data
 
                     EnsureSqliteColumn(conn, "users", "email", "TEXT NOT NULL DEFAULT ''");
                     EnsureSqliteColumn(conn, "users", "city", "TEXT NOT NULL DEFAULT 'Yogyakarta'");
+
+                    MigrateSqliteEmissionLogsIfNeeded(conn);
+
+                    using var idxCmd = conn.CreateCommand();
+                    idxCmd.CommandText = @"
+                        CREATE INDEX IF NOT EXISTS idx_emission_logs_user_date
+                            ON emission_logs (user_id, log_date DESC, id DESC);
+                    ";
+                    idxCmd.ExecuteNonQuery();
                 }
 
                 SeedInitialDataIfEmpty(conn);
@@ -237,7 +262,206 @@ namespace CarbonAirWpf.Data
             }
         }
 
-        private static void SeedInitialDataIfEmpty(DbConnection conn)
+        private static void MigratePostgreSqlEmissionLogsIfNeeded(DbConnection conn)
+        {
+            bool hasUserId = false;
+            bool hasUsername = false;
+
+            using (var checkCmd = conn.CreateCommand())
+            {
+                checkCmd.CommandText = @"
+                    SELECT column_name
+                    FROM information_schema.columns
+                    WHERE table_schema = current_schema()
+                      AND table_name = 'emission_logs';";
+                using var reader = checkCmd.ExecuteReader();
+                while (reader.Read())
+                {
+                    string col = reader.GetString(0);
+                    if (string.Equals(col, "user_id", StringComparison.OrdinalIgnoreCase)) hasUserId = true;
+                    if (string.Equals(col, "username", StringComparison.OrdinalIgnoreCase)) hasUsername = true;
+                }
+            }
+
+            if (hasUserId && !hasUsername)
+            {
+                return;
+            }
+
+            using var tx = conn.BeginTransaction();
+            try
+            {
+                if (!hasUserId)
+                {
+                    using var addColCmd = conn.CreateCommand();
+                    addColCmd.Transaction = tx;
+                    addColCmd.CommandText = "ALTER TABLE emission_logs ADD COLUMN IF NOT EXISTS user_id INTEGER;";
+                    addColCmd.ExecuteNonQuery();
+                }
+
+                if (hasUsername)
+                {
+                    using var backfillCmd = conn.CreateCommand();
+                    backfillCmd.Transaction = tx;
+                    backfillCmd.CommandText = @"
+                        UPDATE emission_logs e
+                        SET user_id = u.id
+                        FROM users u
+                        WHERE e.user_id IS NULL
+                          AND LOWER(TRIM(e.username)) = LOWER(TRIM(u.username));";
+                    backfillCmd.ExecuteNonQuery();
+                }
+
+                using (var delOrphanCmd = conn.CreateCommand())
+                {
+                    delOrphanCmd.Transaction = tx;
+                    delOrphanCmd.CommandText = "DELETE FROM emission_logs WHERE user_id IS NULL;";
+                    delOrphanCmd.ExecuteNonQuery();
+                }
+
+                using (var notNullCmd = conn.CreateCommand())
+                {
+                    notNullCmd.Transaction = tx;
+                    notNullCmd.CommandText = "ALTER TABLE emission_logs ALTER COLUMN user_id SET NOT NULL;";
+                    notNullCmd.ExecuteNonQuery();
+                }
+
+                using (var fkCmd = conn.CreateCommand())
+                {
+                    fkCmd.Transaction = tx;
+                    fkCmd.CommandText = @"
+                        DO $$
+                        BEGIN
+                            IF NOT EXISTS (
+                                SELECT 1 FROM pg_constraint
+                                WHERE conrelid = 'emission_logs'::regclass
+                                  AND contype = 'f'
+                            ) THEN
+                                ALTER TABLE emission_logs
+                                    ADD CONSTRAINT fk_emission_logs_user
+                                    FOREIGN KEY (user_id) REFERENCES users(id)
+                                    ON DELETE CASCADE;
+                            END IF;
+                        END $$;";
+                    fkCmd.ExecuteNonQuery();
+                }
+
+                if (hasUsername)
+                {
+                    using var dropColCmd = conn.CreateCommand();
+                    dropColCmd.Transaction = tx;
+                    dropColCmd.CommandText = "ALTER TABLE emission_logs DROP COLUMN IF EXISTS username;";
+                    dropColCmd.ExecuteNonQuery();
+                }
+
+                tx.Commit();
+            }
+            catch
+            {
+                tx.Rollback();
+                throw;
+            }
+        }
+
+        private static void MigrateSqliteEmissionLogsIfNeeded(DbConnection conn)
+        {
+            bool hasUserId = false;
+            bool hasUsername = false;
+
+            using (var pragmaCmd = conn.CreateCommand())
+            {
+                pragmaCmd.CommandText = "PRAGMA table_info(emission_logs);";
+                using var reader = pragmaCmd.ExecuteReader();
+                while (reader.Read())
+                {
+                    string col = reader.GetString(1);
+                    if (string.Equals(col, "user_id", StringComparison.OrdinalIgnoreCase)) hasUserId = true;
+                    if (string.Equals(col, "username", StringComparison.OrdinalIgnoreCase)) hasUsername = true;
+                }
+            }
+
+            if (hasUserId && !hasUsername)
+            {
+                return;
+            }
+
+            using (var fkOffCmd = conn.CreateCommand())
+            {
+                fkOffCmd.CommandText = "PRAGMA foreign_keys = OFF;";
+                fkOffCmd.ExecuteNonQuery();
+            }
+
+            try
+            {
+                using var tx = conn.BeginTransaction();
+                try
+                {
+                    using (var createNewCmd = conn.CreateCommand())
+                    {
+                        createNewCmd.Transaction = tx;
+                        createNewCmd.CommandText = @"
+                            CREATE TABLE emission_logs_new (
+                                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                                user_id INTEGER NOT NULL,
+                                energy_type TEXT NOT NULL,
+                                log_date TEXT NOT NULL,
+                                amount REAL NOT NULL,
+                                co2_emission REAL NOT NULL,
+                                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+                            );";
+                        createNewCmd.ExecuteNonQuery();
+                    }
+
+                    if (hasUsername)
+                    {
+                        using var copyCmd = conn.CreateCommand();
+                        copyCmd.Transaction = tx;
+                        copyCmd.CommandText = !hasUserId
+                            ? @"
+                                INSERT INTO emission_logs_new (id, user_id, energy_type, log_date, amount, co2_emission)
+                                SELECT e.id, u.id, e.energy_type, e.log_date, e.amount, e.co2_emission
+                                FROM emission_logs e
+                                INNER JOIN users u ON LOWER(TRIM(e.username)) = LOWER(TRIM(u.username));"
+                            : @"
+                                INSERT INTO emission_logs_new (id, user_id, energy_type, log_date, amount, co2_emission)
+                                SELECT e.id, COALESCE(e.user_id, u.id), e.energy_type, e.log_date, e.amount, e.co2_emission
+                                FROM emission_logs e
+                                LEFT JOIN users u ON LOWER(TRIM(e.username)) = LOWER(TRIM(u.username))
+                                WHERE COALESCE(e.user_id, u.id) IS NOT NULL;";
+                        copyCmd.ExecuteNonQuery();
+                    }
+
+                    using (var dropOldCmd = conn.CreateCommand())
+                    {
+                        dropOldCmd.Transaction = tx;
+                        dropOldCmd.CommandText = "DROP TABLE emission_logs;";
+                        dropOldCmd.ExecuteNonQuery();
+                    }
+
+                    using (var renameCmd = conn.CreateCommand())
+                    {
+                        renameCmd.Transaction = tx;
+                        renameCmd.CommandText = "ALTER TABLE emission_logs_new RENAME TO emission_logs;";
+                        renameCmd.ExecuteNonQuery();
+                    }
+
+                    tx.Commit();
+                }
+                catch
+                {
+                    tx.Rollback();
+                    throw;
+                }
+            }
+            finally
+            {
+                using var fkOnCmd = conn.CreateCommand();
+                fkOnCmd.CommandText = "PRAGMA foreign_keys = ON;";
+                fkOnCmd.ExecuteNonQuery();
+            }
+        }
+
+        private void SeedInitialDataIfEmpty(DbConnection conn)
         {
             using var countCmd = conn.CreateCommand();
             countCmd.CommandText = "SELECT COUNT(*) FROM users";
@@ -248,35 +472,37 @@ namespace CarbonAirWpf.Data
                 return;
             }
 
-            InsertSeedUser(conn, "user1", "user1", "Pengguna Utama", "user1@carbonair.local", "Yogyakarta");
-            InsertSeedUser(conn, "user2", "user2", "Pengguna Biasa", "user2@carbonair.local", "Jakarta");
+            int user1Id = InsertSeedUser(conn, "user1", "user1", "Pengguna Utama", "user1@carbonair.local", "Yogyakarta");
+            int user2Id = InsertSeedUser(conn, "user2", "user2", "Pengguna Biasa", "user2@carbonair.local", "Jakarta");
 
             string today = DateTime.Today.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
             string yesterday = DateTime.Today.AddDays(-1).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
             string twoDaysAgo = DateTime.Today.AddDays(-2).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
 
-            InsertSeedLog(conn, "user1", "Listrik", twoDaysAgo, 24.0, 20.4);
-            InsertSeedLog(conn, "user1", "BBM", yesterday, 9.0, 20.7);
-            InsertSeedLog(conn, "user2", "Listrik", today, 15.0, 12.75);
+            InsertSeedLog(conn, user1Id, "Listrik", twoDaysAgo, 24.0, 20.4);
+            InsertSeedLog(conn, user1Id, "BBM", yesterday, 9.0, 20.7);
+            InsertSeedLog(conn, user2Id, "Listrik", today, 15.0, 12.75);
         }
 
-        private static void InsertSeedUser(DbConnection conn, string username, string password, string role, string email, string city)
+        private int InsertSeedUser(DbConnection conn, string username, string password, string role, string email, string city)
         {
             using var cmd = conn.CreateCommand();
-            cmd.CommandText = "INSERT INTO users (username, password, role, email, city) VALUES (@u, @p, @r, @e, @c)";
+            cmd.CommandText = IsPostgreSql
+                ? "INSERT INTO users (username, password, role, email, city) VALUES (@u, @p, @r, @e, @c) RETURNING id;"
+                : "INSERT INTO users (username, password, role, email, city) VALUES (@u, @p, @r, @e, @c); SELECT last_insert_rowid();";
             AddParam(cmd, "u", username);
             AddParam(cmd, "p", password);
             AddParam(cmd, "r", role);
             AddParam(cmd, "e", email);
             AddParam(cmd, "c", city);
-            cmd.ExecuteNonQuery();
+            return Convert.ToInt32(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
         }
 
-        private static void InsertSeedLog(DbConnection conn, string username, string energyType, string logDate, double amount, double co2)
+        private static void InsertSeedLog(DbConnection conn, int userId, string energyType, string logDate, double amount, double co2)
         {
             using var cmd = conn.CreateCommand();
-            cmd.CommandText = "INSERT INTO emission_logs (username, energy_type, log_date, amount, co2_emission) VALUES (@u, @t, @d, @a, @c)";
-            AddParam(cmd, "u", username);
+            cmd.CommandText = "INSERT INTO emission_logs (user_id, energy_type, log_date, amount, co2_emission) VALUES (@uid, @t, @d, @a, @c)";
+            AddParam(cmd, "uid", userId);
             AddParam(cmd, "t", energyType);
             AddParam(cmd, "d", logDate);
             AddParam(cmd, "a", (decimal)amount);
@@ -290,7 +516,7 @@ namespace CarbonAirWpf.Data
             conn.Open();
 
             using var cmd = conn.CreateCommand();
-            cmd.CommandText = "SELECT username, role, email, city FROM users WHERE username = @u AND password = @p LIMIT 1";
+            cmd.CommandText = "SELECT id, username, role, email, city FROM users WHERE username = @u AND password = @p LIMIT 1";
             AddParam(cmd, "u", username.Trim());
             AddParam(cmd, "p", password.Trim());
 
@@ -298,10 +524,11 @@ namespace CarbonAirWpf.Data
             if (reader.Read())
             {
                 return new UserDbRecord(
-                    reader.GetString(0),
+                    reader.GetInt32(0),
                     reader.GetString(1),
-                    reader.IsDBNull(2) ? string.Empty : reader.GetString(2),
-                    reader.IsDBNull(3) || string.IsNullOrWhiteSpace(reader.GetString(3)) ? "Yogyakarta" : reader.GetString(3)
+                    reader.GetString(2),
+                    reader.IsDBNull(3) ? string.Empty : reader.GetString(3),
+                    reader.IsDBNull(4) || string.IsNullOrWhiteSpace(reader.GetString(4)) ? "Yogyakarta" : reader.GetString(4)
                 );
             }
 
@@ -314,17 +541,18 @@ namespace CarbonAirWpf.Data
             conn.Open();
 
             using var cmd = conn.CreateCommand();
-            cmd.CommandText = "SELECT username, role, email, city FROM users WHERE username = @u LIMIT 1";
+            cmd.CommandText = "SELECT id, username, role, email, city FROM users WHERE username = @u LIMIT 1";
             AddParam(cmd, "u", username.Trim());
 
             using var reader = cmd.ExecuteReader();
             if (reader.Read())
             {
                 return new UserDbRecord(
-                    reader.GetString(0),
+                    reader.GetInt32(0),
                     reader.GetString(1),
-                    reader.IsDBNull(2) ? string.Empty : reader.GetString(2),
-                    reader.IsDBNull(3) || string.IsNullOrWhiteSpace(reader.GetString(3)) ? "Yogyakarta" : reader.GetString(3)
+                    reader.GetString(2),
+                    reader.IsDBNull(3) ? string.Empty : reader.GetString(3),
+                    reader.IsDBNull(4) || string.IsNullOrWhiteSpace(reader.GetString(4)) ? "Yogyakarta" : reader.GetString(4)
                 );
             }
 
@@ -392,6 +620,28 @@ namespace CarbonAirWpf.Data
             return cmd.ExecuteNonQuery() > 0;
         }
 
+        public List<UserDbRecord> GetAllUsers()
+        {
+            var users = new List<UserDbRecord>();
+            using var conn = CreateConnection();
+            conn.Open();
+
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT id, username, role, email, city FROM users ORDER BY id ASC";
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                users.Add(new UserDbRecord(
+                    reader.GetInt32(0),
+                    reader.GetString(1),
+                    reader.GetString(2),
+                    reader.IsDBNull(3) ? string.Empty : reader.GetString(3),
+                    reader.IsDBNull(4) || string.IsNullOrWhiteSpace(reader.GetString(4)) ? "Yogyakarta" : reader.GetString(4)
+                ));
+            }
+            return users;
+        }
+
         public List<string> GetAllUsernames()
         {
             var usernames = new List<string>();
@@ -408,7 +658,7 @@ namespace CarbonAirWpf.Data
             return usernames;
         }
 
-        public List<EmissionRecord> GetEmissionLogsFromDb(string username, string? energyType = null)
+        public List<EmissionRecord> GetEmissionLogsFromDb(int userId, string? energyType = null)
         {
             var logs = new List<EmissionRecord>();
             try
@@ -421,10 +671,18 @@ namespace CarbonAirWpf.Data
                                     !string.Equals(energyType, "Semua", StringComparison.OrdinalIgnoreCase);
 
                 cmd.CommandText = filterEnergy
-                    ? "SELECT id, username, energy_type, log_date, amount, co2_emission FROM emission_logs WHERE username = @u AND LOWER(energy_type) = LOWER(@t) ORDER BY log_date DESC, id DESC"
-                    : "SELECT id, username, energy_type, log_date, amount, co2_emission FROM emission_logs WHERE username = @u ORDER BY log_date DESC, id DESC";
+                    ? @"SELECT e.id, e.user_id, u.username, e.energy_type, e.log_date, e.amount, e.co2_emission
+                        FROM emission_logs e
+                        INNER JOIN users u ON u.id = e.user_id
+                        WHERE e.user_id = @uid AND LOWER(e.energy_type) = LOWER(@t)
+                        ORDER BY e.log_date DESC, e.id DESC"
+                    : @"SELECT e.id, e.user_id, u.username, e.energy_type, e.log_date, e.amount, e.co2_emission
+                        FROM emission_logs e
+                        INNER JOIN users u ON u.id = e.user_id
+                        WHERE e.user_id = @uid
+                        ORDER BY e.log_date DESC, e.id DESC";
 
-                AddParam(cmd, "u", username.Trim());
+                AddParam(cmd, "uid", userId);
                 if (filterEnergy)
                 {
                     AddParam(cmd, "t", energyType!.Trim());
@@ -436,11 +694,12 @@ namespace CarbonAirWpf.Data
                     logs.Add(new EmissionRecord
                     {
                         Id = reader.GetInt32(0),
-                        Username = reader.GetString(1),
-                        EnergyType = reader.GetString(2),
-                        Date = reader.GetString(3),
-                        Amount = Convert.ToDouble(reader.GetValue(4), CultureInfo.InvariantCulture),
-                        Co2 = Convert.ToDouble(reader.GetValue(5), CultureInfo.InvariantCulture)
+                        UserId = reader.GetInt32(1),
+                        Username = reader.GetString(2),
+                        EnergyType = reader.GetString(3),
+                        Date = reader.GetString(4),
+                        Amount = Convert.ToDouble(reader.GetValue(5), CultureInfo.InvariantCulture),
+                        Co2 = Convert.ToDouble(reader.GetValue(6), CultureInfo.InvariantCulture)
                     });
                 }
             }
@@ -461,17 +720,17 @@ namespace CarbonAirWpf.Data
                 using var cmd = conn.CreateCommand();
                 if (IsPostgreSql)
                 {
-                    cmd.CommandText = @"INSERT INTO emission_logs (username, energy_type, log_date, amount, co2_emission)
-                                        VALUES (@u, @t, @d, @a, @c) RETURNING id;";
+                    cmd.CommandText = @"INSERT INTO emission_logs (user_id, energy_type, log_date, amount, co2_emission)
+                                        VALUES (@uid, @t, @d, @a, @c) RETURNING id;";
                 }
                 else
                 {
-                    cmd.CommandText = @"INSERT INTO emission_logs (username, energy_type, log_date, amount, co2_emission)
-                                        VALUES (@u, @t, @d, @a, @c);
+                    cmd.CommandText = @"INSERT INTO emission_logs (user_id, energy_type, log_date, amount, co2_emission)
+                                        VALUES (@uid, @t, @d, @a, @c);
                                         SELECT last_insert_rowid();";
                 }
 
-                AddParam(cmd, "u", record.Username);
+                AddParam(cmd, "uid", record.UserId);
                 AddParam(cmd, "t", record.EnergyType);
                 AddParam(cmd, "d", record.Date);
                 AddParam(cmd, "a", (decimal)record.Amount);
@@ -499,13 +758,13 @@ namespace CarbonAirWpf.Data
                 using var cmd = conn.CreateCommand();
                 cmd.CommandText = @"UPDATE emission_logs
                                     SET energy_type = @t, log_date = @d, amount = @a, co2_emission = @c
-                                    WHERE id = @id AND username = @u;";
+                                    WHERE id = @id AND user_id = @uid;";
                 AddParam(cmd, "t", record.EnergyType);
                 AddParam(cmd, "d", record.Date);
                 AddParam(cmd, "a", (decimal)record.Amount);
                 AddParam(cmd, "c", (decimal)record.Co2);
                 AddParam(cmd, "id", record.Id);
-                AddParam(cmd, "u", record.Username);
+                AddParam(cmd, "uid", record.UserId);
 
                 return cmd.ExecuteNonQuery() > 0;
             }
@@ -516,7 +775,7 @@ namespace CarbonAirWpf.Data
             }
         }
 
-        public bool DeleteEmissionLogFromDb(int id, string username)
+        public bool DeleteEmissionLogFromDb(int id, int userId)
         {
             try
             {
@@ -524,9 +783,9 @@ namespace CarbonAirWpf.Data
                 conn.Open();
 
                 using var cmd = conn.CreateCommand();
-                cmd.CommandText = "DELETE FROM emission_logs WHERE id = @id AND username = @u;";
+                cmd.CommandText = "DELETE FROM emission_logs WHERE id = @id AND user_id = @uid;";
                 AddParam(cmd, "id", id);
-                AddParam(cmd, "u", username.Trim());
+                AddParam(cmd, "uid", userId);
 
                 return cmd.ExecuteNonQuery() > 0;
             }

@@ -50,7 +50,7 @@ flowchart LR
 
 ## ERD (Entity Relationship Diagram)
 
-Basis data CarbonAir terdiri atas dua tabel utama (`users` dan `emission_logs`) dengan relasi *one-to-many* berdasarkan `username`:
+Basis data CarbonAir terdiri atas dua tabel utama (`users` dan `emission_logs`) dengan relasi *one-to-many* menggunakan foreign key `user_id` yang merujuk ke `users.id`:
 
 ```mermaid
 erDiagram
@@ -65,7 +65,7 @@ erDiagram
     }
     emission_logs {
         serial id PK
-        varchar username FK
+        integer user_id FK
         varchar energy_type
         varchar log_date
         numeric amount
@@ -116,9 +116,9 @@ Seluruh logika domain di dalam `CarbonAirWpf/Models/` dan `CarbonAirWpf/Services
 Pengujian aplikasi dilakukan melalui dua pendekatan yang saling melengkapi:
 
 ### 1. Automated Testing (`CarbonAir.Tests` — xUnit)
-Dijalankan melalui perintah `dotnet test CarbonAir.sln -c Release`, terdiri atas **14 metode test (`[Fact]` / `[Theory]`) yang mencakup 19 skenario eksekusi** pada 3 berkas pengujian:
+Dijalankan melalui perintah `dotnet test CarbonAir.sln -c Release`, terdiri atas **16 metode test (`[Fact]` / `[Theory]`) yang mencakup 21 skenario eksekusi** pada 3 berkas pengujian:
 - **`ModelsAndCalculatorTests.cs`:** Menguji kalkulator emisi polimorfis Listrik & BBM, hierarki `AdminAccount`/`RegularAccount`, enkapsulasi `EmissionRecord`, klasifikasi 6 tingkat US EPA pada `AirQualityData`, serta validasi 12 koordinat kota preset `CityLocation`.
-- **`DatabaseAndServicesTests.cs`:** Menguji inisialisasi skema SQLite terisolasi, *seeding* idempoten, login, registrasi, ubah profil/password, CRUD log emisi, ekspor `.csv`, rekomendasi cerdas, serta persistensi `appsettings.json`.
+- **`DatabaseAndServicesTests.cs`:** Menguji inisialisasi skema SQLite terisolasi, *seeding* idempoten, login, registrasi, ubah profil/password, CRUD log emisi berbasis `user_id`, penegakan *foreign key* & `ON DELETE CASCADE`, migrasi otomatis tabel lama, ekspor `.csv`, rekomendasi cerdas, serta persistensi `appsettings.json`.
 - **`AirQualityApiServiceTests.cs`:** Menguji pengambilan data *real-time* Open-Meteo Yogyakarta, batch 12 kota Indonesia, pencarian kota `Bandung` via Geocoding API, uji latensi koneksi, serta simulasi *fallback offline*.
 
 ### 2. Functional Testing (Black Box Testing — Lab 10.2)

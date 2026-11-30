@@ -29,9 +29,9 @@ namespace CarbonAirWpf.Services
             return new ElectricityEmissionCalculator();
         }
 
-        public bool RecordEmission(string username, string energyType, double amount, string date)
+        public bool RecordEmission(int userId, string energyType, double amount, string date)
         {
-            if (string.IsNullOrWhiteSpace(username) || amount <= 0 || double.IsNaN(amount) || double.IsInfinity(amount))
+            if (userId <= 0 || amount <= 0 || double.IsNaN(amount) || double.IsInfinity(amount))
             {
                 return false;
             }
@@ -55,7 +55,7 @@ namespace CarbonAirWpf.Services
 
             var record = new EmissionRecord
             {
-                Username = username.Trim(),
+                UserId = userId,
                 EnergyType = calculator.EnergyType,
                 Amount = amount,
                 Date = normalizedDate,
@@ -65,9 +65,9 @@ namespace CarbonAirWpf.Services
             return _dbHelper.InsertEmissionLogToDb(record) > 0;
         }
 
-        public bool UpdateEmission(int id, string username, string energyType, double amount, string date)
+        public bool UpdateEmission(int id, int userId, string energyType, double amount, string date)
         {
-            if (id <= 0 || string.IsNullOrWhiteSpace(username) || amount <= 0 || double.IsNaN(amount) || double.IsInfinity(amount))
+            if (id <= 0 || userId <= 0 || amount <= 0 || double.IsNaN(amount) || double.IsInfinity(amount))
             {
                 return false;
             }
@@ -83,7 +83,7 @@ namespace CarbonAirWpf.Services
             var record = new EmissionRecord
             {
                 Id = id,
-                Username = username.Trim(),
+                UserId = userId,
                 EnergyType = calculator.EnergyType,
                 Amount = amount,
                 Date = parsed.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
@@ -93,23 +93,23 @@ namespace CarbonAirWpf.Services
             return _dbHelper.UpdateEmissionLogInDb(record);
         }
 
-        public bool DeleteEmission(int id, string username)
+        public bool DeleteEmission(int id, int userId)
         {
-            if (id <= 0 || string.IsNullOrWhiteSpace(username))
+            if (id <= 0 || userId <= 0)
             {
                 return false;
             }
 
-            return _dbHelper.DeleteEmissionLogFromDb(id, username);
+            return _dbHelper.DeleteEmissionLogFromDb(id, userId);
         }
 
-        public List<EmissionRecord> GetUserLogs(string username, string? energyFilter = null)
+        public List<EmissionRecord> GetUserLogs(int userId, string? energyFilter = null)
         {
-            if (string.IsNullOrWhiteSpace(username))
+            if (userId <= 0)
             {
                 return new List<EmissionRecord>();
             }
-            return _dbHelper.GetEmissionLogsFromDb(username, energyFilter);
+            return _dbHelper.GetEmissionLogsFromDb(userId, energyFilter);
         }
 
         public bool ExportLogsToCsv(IEnumerable<EmissionRecord> logs, string filePath)
