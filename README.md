@@ -1,4 +1,4 @@
-# CARBONAIR (MVP v1.0)
+# CARBONAIR
 
 **CarbonAir** adalah aplikasi desktop berbasis WPF (.NET 10) yang menampilkan data kualitas udara secara *real-time* melalui integrasi **Open-Meteo Web REST API**, menyajikan peta stasiun kualitas udara di 12 kota Indonesia, mencatat konsumsi energi harian (Listrik & BBM) menjadi jejak emisi karbon yang tersimpan di database (**SQLite lokal / PostgreSQL & Supabase**), serta dilengkapi notifikasi peringatan bahaya polusi di desktop.
 
