@@ -57,7 +57,7 @@ erDiagram
     users ||--o{ emission_logs : "mencatat"
     users {
         serial id PK
-        varchar username UK
+        varchar username
         varchar password
         varchar role
         varchar email
